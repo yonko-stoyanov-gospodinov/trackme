@@ -8,7 +8,7 @@ A macOS menu bar app that shows what your Claude Code sessions cost, for pay-per
 - **Keep awake:** holds off system sleep while a Claude Code session is working, and for a few minutes after, so a long task is not cut off when you walk away. The screen still locks.
 - **Status line:** a script for Claude Code's status line that shows the context fill, model, folder, git branch, and the customer's spend today and in total, taken from the app.
 
-Everything is computed on your Mac from files Claude Code already writes. The app makes no network requests.
+Everything is computed on your Mac from files Claude Code already writes. The app makes no network requests, except when you start a pull request review.
 
 ## Build and run
 
@@ -91,6 +91,31 @@ Claude Code runs the script after every assistant message and gives it the conte
 
 The script needs `jq`, which macOS 15 and later include.
 
+## Reviewing pull requests against a Jira issue
+
+Click the magnifier icon in the top right of the popup, or choose **Review pull requests…** in the menu bar menu. Paste the pull request URLs and, optionally, the Jira issue they implement, one per line:
+
+```
+https://github.example.com/acme/billing-service/pull/62
+https://github.example.com/acme/billing-worker/pull/137
+https://jira.example.com/jira/browse/ABC-123
+```
+
+pick the customer and the model, and click **Start review**. Reviews are always written in English and kept short: a one-line verdict and a numbered list of what should be fixed (Blocking or Should fix, with file and line), with no nits, praise or summaries. The window shows each step while it works and the review at the end, with its cost. **Continue in Terminal** opens the same Claude session to ask follow-up questions; **Open folder** shows everything that was collected. Several reviews can run at once, each in its own window.
+
+What happens:
+
+1. **Branches and the Jira issue.** Each PR's branch is read first. Branches are expected to be named `<type>/<KEY>-<ID>_<description>` after their Jira issue, for example `feature/ABC-123_short_description`. Without a Jira URL, the issue is taken from the branch names, on the Jira of the last issue URL you gave (so give one once); if the PRs' branches name different issues, add the Jira URL. A branch that does not follow the pattern, or names another issue than the one reviewed, is listed in the instructions and reported in the review under Should fix.
+2. **Jira.** Company single sign-on often lets only managed apps through, so trackme does not sign in itself. It opens the issue's REST URL in your default browser, where you are signed in already, and waits: click **Copy** in Firefox's JSON viewer (or press ⌘A, ⌘C in Chrome and Safari), and trackme picks the issue up from the clipboard and goes on. **Open again** reopens the tab; **Continue without Jira** reviews the PRs on their descriptions alone. Fields are saved with their names, so custom fields such as acceptance criteria are readable.
+3. **Pull requests.** Each PR's description, comments, commits and diff are read with `gh`, and the PR's head is cloned (a light, blob-less clone) so Claude can read the code around the change. Uncheck **Check out the pull requests** to skip that. Your own clones are not touched.
+4. **Claude.** Everything goes into `~/reviews/<issue>-<time>/`, and Claude Code runs in the customer's **project folder** (your home folder until you pick one with **Choose…**; it is remembered per customer). Running there means the review uses that project's `CLAUDE.md` and Claude's memory of the project. The review folder is added with `--add-dir`. Claude is started through `<customer>-claude.sh` when that script is on your `PATH`, otherwise as `claude --name <customer>`, so trackme books the cost to the customer. The review is saved as `review.md` in the review folder.
+
+**Clean-up.** The code checkouts (about 150 MB a review) are deleted when you close the review window; the review, the instructions, the diffs and the issue stay. When the app starts, it removes checkouts left behind (after a crash, say) and whole review folders older than 30 days. Only folders named like a review (`<issue>-<yyyyMMdd>-<HHmmss>`) are touched. Claude Code keeps the session itself, and removes it after its own 30 days.
+
+The review session may read files but not change anything: on top of the project's own permission rules, editing and writing files, `gh`, `kubectl`, `docker`, `helm`, `curl`, `rm`, `mv` and every git command that changes something (and any `git -C …`) are denied for it.
+
+Needs `gh` signed in to each PR host. If it is not, the window says so and **Sign in in Terminal** runs `gh auth login --hostname <host>` for you; `gh` keeps one sign-in per host, so github.com and the enterprise host work side by side.
+
 ## Prices
 
 Built-in prices are Anthropic's API list prices as read on 2026-10-03 from
@@ -109,8 +134,8 @@ Each entry's `match` is looked for inside the model ID, and the longest match wi
 ## Layout
 
 ```
-sources/core   engine: parsing, prices, totals, hook states, settings merge, status line export (no UI; builds on any platform)
-sources/app    menu bar item, widget popover, views, sleep assertion, hook command
+sources/core   engine: parsing, prices, totals, hook states, settings merge, status line export, review inputs (no UI; builds on any platform)
+sources/app    menu bar item, widget popover, views, sleep assertion, hook command, review window
 tests          engine tests with hand-computed expected totals; tests/run.sh compiles and runs them
 scripts        start scripts that name a session after a customer, and the Claude Code status line
 build.sh       compiles and packages the .app

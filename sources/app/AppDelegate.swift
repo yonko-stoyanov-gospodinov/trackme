@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         menu.delegate = self
+        NSApp.mainMenu = editMenu()
         // objectWillChange fires before the model changes; the hop to the next run loop pass
         // reads the new values.
         titleObserver = model.objectWillChange
@@ -31,6 +32,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             .sink { [weak self] _ in self?.updateTitle() }
         updateTitle()
         model.start()
+        // No review window is open yet: drop leftover checkouts, and reviews past 30 days.
+        DispatchQueue.global(qos: .utility).async {
+            ReviewFolders.cleanUp(root: ReviewSettings.reviewsFolder)
+        }
     }
 
     /// The spend of the customer chosen in the popover, all time or since the chosen day, as
@@ -43,6 +48,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         }
         let total = model.sinceTotals ?? model.totals(.all)
         button.title = Format.money(total.cost)
+    }
+
+    /// Never shown (the app has no menu bar of its own), but its shortcuts make copy, paste
+    /// and undo work in the review window's text fields.
+    private func editMenu() -> NSMenu {
+        let main = NSMenu()
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let item = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        item.submenu = edit
+        main.addItem(item)
+        return main
     }
 
     // MARK: Menu bar item
@@ -99,7 +124,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     }
 
     private func makePopover() -> NSPopover {
-        let hosting = WidgetHostingView(rootView: WidgetView(model: model))
+        let hosting = WidgetHostingView(rootView: WidgetView(model: model, onReview: { [unowned self] in
+            self.popover?.close()
+            self.reviewPullRequests()
+        }))
         hosting.contextMenu = { [unowned self] in self.contextMenu() }
         let controller = NSViewController()
         controller.view = hosting
@@ -151,6 +179,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         menu.addItem(.separator())
 
         add("Refresh now", #selector(refresh))
+        menu.addItem(.separator())
+        add("Review pull requests…", #selector(reviewPullRequests))
         menu.addItem(.separator())
         add("Customers…", #selector(editCustomers))
         add("Since…", #selector(chooseSince))
@@ -210,6 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     }
 
     @objc private func refresh() { model.refresh() }
+    @objc private func reviewPullRequests() { ReviewWindows.show(customers: model.pinnedCustomers) }
     @objc private func editCustomers() { model.editCustomers() }
     @objc private func chooseSince() { model.chooseSince() }
     @objc private func resetSince() { model.resetSince() }
