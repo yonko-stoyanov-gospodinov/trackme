@@ -52,6 +52,8 @@ final class WidgetHostingView<Content: View>: NSHostingView<Content> {
 /// The widget's content: the spend of the chosen customer and who is working.
 struct WidgetView: View {
     @ObservedObject var model: AppModel
+    /// Opens the pull request review window.
+    var onReview: () -> Void = {}
 
     private var activeCount: Int {
         return model.snapshot.sessions.filter { model.isActive($0) }.count
@@ -88,6 +90,15 @@ struct WidgetView: View {
                         .foregroundColor(Theme.accent)
                         .hint(awakeHelp)
                 }
+                Button(action: onReview) {
+                    Image(systemName: "text.magnifyingglass")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Theme.muted)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, 4)
+                .hint("Review pull requests")
             }
 
             CustomerTabs(choices: model.customerChoices, selection: $model.customerFilter)

@@ -523,6 +523,134 @@ do {
     check(JSONSerialization.isValidJSONObject(installed), "settings stay serialisable")
 }
 
+// MARK: Pull request review
+
+do {
+    let t = try! ReviewTargets.parse("""
+        https://github.example.com/acme/billing-service/pull/62
+        https://github.example.com/acme/billing-worker/pull/137/files?x=1#diff,
+        https://jira.example.com/jira/browse/ABC-123?focusedCommentId=1
+        https://github.example.com/acme/billing-service/pull/62
+        """)
+    check(t.pullRequests.count == 2, "two PRs, duplicate dropped")
+    check(t.pullRequests[1] == PullRequestRef(host: "github.example.com", owner: "acme",
+                                              repo: "billing-worker", number: 137), "PR with /files")
+    check(t.pullRequests[0].ghRepo == "github.example.com/acme/billing-service", "gh -R form")
+    check(t.jira == JiraRef(base: "https://jira.example.com/jira", key: "ABC-123"), "Jira base and key")
+    check(t.jira!.apiURL == "https://jira.example.com/jira/rest/api/2/issue/ABC-123?expand=names", "API URL")
+    check((try? ReviewTargets.parse("https://x.example/browse/ABC-1")) == nil, "Jira alone is not enough")
+    check((try? ReviewTargets.parse("https://github.com/a/b/pull/1 https://example.com/foo")) == nil, "unknown URL rejected")
+    check((try? ReviewTargets.parse("https://github.com/a/b/pull/1 https://j/browse/A-1 https://j/browse/B-2")) == nil,
+          "two Jira issues rejected")
+    check((try? ReviewTargets.parse("https://github.com/a/b/issues/1")) == nil, "issue is not a PR")
+
+    let jiraJSON = """
+        {"key":"ABC-123","names":{"summary":"Summary","customfield_10500":"Acceptance Criteria","customfield_1":"Empty"},
+         "fields":{"summary":"Add thing","issuetype":{"name":"Story"},"status":{"name":"In Review"},"priority":null,
+                   "description":"Do *X*","customfield_10500":"- A\\n- B","customfield_1":null,"labels":[],
+                   "comment":{"comments":[{"author":{"displayName":"Alex"},"created":"2026-11-30T10:00:00.000+0100","body":"also Y"}]}}}
+        """
+    let (md, cleaned) = try! ReviewMarkdown.jira(jiraJSON.data(using: .utf8)!)
+    check(md.hasPrefix("# ABC-123: Add thing"), "Jira title")
+    check(md.contains("- Status: In Review") && !md.contains("Priority"), "status shown, empty priority left out")
+    check(md.contains("## Acceptance Criteria\n\n- A\n- B"), "custom field by name")
+    check(md.contains("### Alex (2026-11-30)\n\nalso Y"), "comment")
+    let cleanedFields = (try! JSONSerialization.jsonObject(with: cleaned) as! [String: Any])["fields"] as! [String: Any]
+    check(cleanedFields["Acceptance Criteria"] != nil && cleanedFields["Empty"] == nil && cleanedFields["labels"] == nil,
+          "JSON: names applied, empty fields dropped")
+    check((try? ReviewMarkdown.jira("<html>login</html>".data(using: .utf8)!)) == nil, "HTML login page rejected")
+    let raw = jiraJSON.data(using: .utf8)!
+    check(ReviewMarkdown.jiraIssueJSON(in: raw, key: "ABC-123") == raw, "copied JSON accepted")
+    check(ReviewMarkdown.jiraIssueJSON(in: raw, key: "abc-123") != nil, "key case ignored")
+    check(ReviewMarkdown.jiraIssueJSON(in: Data(("Pretty-print\n" + jiraJSON + "\n").utf8), key: "ABC-123") != nil,
+          "JSON with page text around it")
+    check(ReviewMarkdown.jiraIssueJSON(in: raw, key: "ABC-1") == nil, "other issue ignored")
+    check(ReviewMarkdown.jiraIssueJSON(in: Data(#"{"errorMessages":["Issue does not exist"]}"#.utf8), key: "ABC-123") == nil,
+          "error JSON ignored")
+    check(ReviewMarkdown.jiraIssueJSON(in: Data("some text".utf8), key: "ABC-123") == nil, "plain text ignored")
+
+    let prJSON = """
+        {"number":62,"title":"Add REST call","url":"https://h/o/r/pull/62","author":{"login":"dev1"},"state":"OPEN",
+         "baseRefName":"develop","headRefName":"feature/ABC-123","body":"",
+         "files":[{"path":"a/B.java","additions":10,"deletions":2}],
+         "commits":[{"oid":"0123456789abcdef","messageHeadline":"ABC-123 add call"}],
+         "comments":[{"author":{"login":"rev"},"body":"nice"}],
+         "reviews":[{"author":{"login":"rev2"},"state":"COMMENTED","body":""}]}
+        """
+    let pr = try! ReviewMarkdown.pullRequest(prJSON.data(using: .utf8)!)
+    check(pr.contains("# Add REST call (#62)") && pr.contains("feature/ABC-123 -> develop"), "PR header")
+    check(pr.contains("## Description\n\n(none)"), "empty body")
+    check(pr.contains("- a/B.java (+10 -2)") && pr.contains("- 01234567 ABC-123 add call"), "files and commits")
+    check(pr.contains("- rev: nice") && !pr.contains("rev2"), "comments; empty review left out")
+
+    let text = ReviewMarkdown.instructions(targets: t, folder: "/r", checkouts: true, branches: [
+        t.pullRequests[0].label: "feature/ABC-123_pipeline_rest_call",
+        t.pullRequests[1].label: "ABC-123-rest"])
+    check(text.contains("/r/jira/ABC-123.md") && text.contains("/r/repos/billing-service-62"), "absolute paths")
+    check(text.contains("in English"), "English")
+    check(text.contains("feature/ABC-123_pipeline_rest_call (ok)"), "good branch marked ok")
+    check(text.contains("ABC-123-rest (does not follow the pattern)"), "bad branch reported")
+    let wrongKey = ReviewMarkdown.instructions(targets: t, folder: "/r", checkouts: false,
+                                               branches: [t.pullRequests[0].label: "bugfix/ABC-1_x"])
+    check(wrongKey.contains("bugfix/ABC-1_x (names ABC-1, not ABC-123)"), "branch naming another issue")
+
+    check(BranchName.follows("feature/ABC-10405_filter_favorite_validation"), "example follows")
+    check(BranchName.follows("bugfix/ABC-7_x"), "short one follows")
+    check(!BranchName.follows("feature/ABC-10405-filter"), "dash instead of underscore")
+    check(!BranchName.follows("ABC-10405_filter"), "no type")
+    check(!BranchName.follows("Feature/ABC-10405_filter"), "type in capitals")
+    check(!BranchName.follows("feature/abc-10405_filter"), "key in lower case")
+    check(BranchName.jiraKey("feature/ABC-10405_filter_favorite_validation") == "ABC-10405", "key from branch")
+    check(BranchName.jiraKey("feature/abc-77-x") == "ABC-77", "key from a sloppy branch")
+    check(BranchName.jiraKey("develop") == nil, "no key")
+    check((try? BranchName.jira(fromBranches: ["feature/ABC-10405_a"], base: "https://jira.example.com/jira")) ==
+          JiraRef(base: "https://jira.example.com/jira", key: "ABC-10405"), "one PR: issue from its branch")
+    check((try? BranchName.jira(fromBranches: ["feature/ABC-5_a", "bugfix/ABC-5_b"], base: "j"))??.key == "ABC-5", "branches agree")
+    check((try? BranchName.jira(fromBranches: ["develop"], base: "j")) == .some(nil), "no key anywhere: no issue")
+    check((try? BranchName.jira(fromBranches: ["feature/ABC-5_a", "feature/ABC-6_b"], base: "j")) == nil, "different keys: error")
+
+    let started = ClaudeEvent.parse(#"{"type":"system","subtype":"init","session_id":"s1","model":"claude-opus-5-5"}"#)
+    check(started == .started(sessionID: "s1", model: "claude-opus-5-5"), "init event")
+    let tool = ClaudeEvent.parse(#"{"type":"assistant","message":{"content":[{"type":"text","text":"x"},{"type":"tool_use","name":"Read","input":{"file_path":"/r/repos/a/B.java"}}]}}"#, folder: "/r")
+    check(tool == .tool(name: "Read", detail: "repos/a/B.java"), "tool event, path made relative")
+    check(ClaudeEvent.parse(#"{"type":"assistant","message":{"content":[{"type":"text","text":"x"}]}}"#) == nil, "text only: no event")
+    let done = ClaudeEvent.parse(###"{"type":"result","subtype":"success","is_error":false,"result":"## Verdict","total_cost_usd":1.25}"###)
+    check(done == .finished(text: "## Verdict", cost: 1.25, isError: false), "result event")
+    check(ClaudeEvent.parse("not json") == nil, "garbage ignored")
+}
+
+// MARK: Review folder clean-up
+
+do {
+    let reviews = root + "/reviews"
+    func folder(_ name: String, repos: Bool = true) {
+        try! fm.createDirectory(atPath: "\(reviews)/\(name)/prs", withIntermediateDirectories: true)
+        try! "x".write(toFile: "\(reviews)/\(name)/review.md", atomically: true, encoding: .utf8)
+        if repos { try! fm.createDirectory(atPath: "\(reviews)/\(name)/repos/a/.git", withIntermediateDirectories: true) }
+    }
+    folder("ABC-1-20261101-090000")             // 33 days old: goes
+    folder("ABC-2-20261120-090000")             // recent: checkouts go, review stays
+    folder("pr-review-20261204-100000")         // open in a window: untouched
+    folder("pr-review-20261203-100000", repos: false)
+    folder("my-notes")                          // not a review folder
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "yyyyMMdd-HHmmss"
+    let now = f.date(from: "20261204-120000")!
+
+    check(ReviewFolders.date(of: "ABC-10405-20261204-121640") == f.date(from: "20261204-121640"), "date from name")
+    check(ReviewFolders.date(of: "my-notes") == nil && ReviewFolders.date(of: "20261204-121640") == nil, "not review folders")
+
+    let removed = ReviewFolders.cleanUp(root: reviews, now: now, keep: ["\(reviews)/pr-review-20261204-100000"])
+    check(!fm.fileExists(atPath: "\(reviews)/ABC-1-20261101-090000"), "old review removed")
+    check(!fm.fileExists(atPath: "\(reviews)/ABC-2-20261120-090000/repos"), "recent review's checkouts removed")
+    check(fm.fileExists(atPath: "\(reviews)/ABC-2-20261120-090000/review.md"), "recent review kept")
+    check(fm.fileExists(atPath: "\(reviews)/pr-review-20261204-100000/repos"), "open review untouched")
+    check(fm.fileExists(atPath: "\(reviews)/my-notes/repos"), "other folder untouched")
+    check(removed.count == 2, "two removals reported, got \(removed)")
+    check(ReviewFolders.cleanUp(root: reviews + "/missing", now: now).isEmpty, "no folder, nothing to do")
+}
+
 try? fm.removeItem(atPath: root)
 print(failures == 0 ? "PASS: \(checks) checks" : "FAILED: \(failures) of \(checks) checks")
 exit(failures == 0 ? 0 : 1)
